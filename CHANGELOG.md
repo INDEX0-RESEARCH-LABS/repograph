@@ -27,6 +27,8 @@ All notable changes to this project are documented here. The format is based on 
 
 ### Fixed
 
+- Removed-symbol findings require a direct import-bound call to a module-level name.
+  Ambiguous attribute matches are shown under blind spots with their source locations.
 - Git diffs parse renames (`--no-renames`), unicode and space-containing paths, and top-level `a/` directories correctly; a git timeout returns an error result instead of raising.
 - Path normalization no longer strips leading dots, so `.storybook/main.ts` stays intact.
 - Python package aliases come from the indexed file set and walk to the top-most contiguous package, so resolution no longer depends on the process working directory.

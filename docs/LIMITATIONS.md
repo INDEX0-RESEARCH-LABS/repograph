@@ -69,6 +69,9 @@ RepoGraph reports what static parsing can establish. It does not prove safety.
   as a removal. A file that cannot be parsed or read on either side has a comparison blind spot.
   A wholly deleted file has no resolved edges in the current index. Inspect any surviving
   callers manually using the deleted path and unresolved-import evidence.
+- Removed-symbol call findings require direct import binding to a module-level name. A matching
+  method spelling and import path can still refer to a different object. Such candidate sites
+  appear under `ambiguous-removed-symbol-references` for manual inspection.
 - The MCP server is read-only. It has no auth; HTTP mode is localhost by default and warns on non-loopback binds.
 - Index files are local and gitignored by convention (`.repograph/`).
 

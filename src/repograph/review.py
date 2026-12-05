@@ -48,7 +48,7 @@ def render_review(data: dict) -> str:
             removed_calls.append(f"- [{reason['confidence']}] {location} references {symbol}, defined at {origin} before the change.")
     section("References to removed symbols", removed_calls)
     section("Removed symbols", [
-        f"- {_code(s['name'])} at {_code(s['evidence']['location'])} before the change."
+        f"- {_code(s['qualified_name'])} at {_code(s['evidence']['location'])} before the change."
         for s in removals
     ], target["removed_symbols_total"])
     section("Affected routes", [
@@ -81,6 +81,12 @@ def render_review(data: dict) -> str:
     for spot in data["blind_spots"]:
         rows.append(f"- **{spot['kind']}** ({spot['count']}). {spot['message']}")
         items = spot.get("items", [])
+        if spot["kind"] == "ambiguous-removed-symbol-references":
+            for item in items[:5]:
+                rows.append(f"  - [{item['confidence']}] {_code(item['evidence']['location'])}"
+                            f" may match {_code(item['qualified_name'])} in {_code(item['target'])}.")
+            if spot["count"] > 5:
+                rows.append(f"  - {spot['count'] - 5} additional sites omitted here.")
         if items and all(isinstance(item, str) for item in items):
             rows[-1] += " " + ", ".join(_code(item) for item in items[:5]) + "."
             omitted = spot["count"] - min(5, len(items))

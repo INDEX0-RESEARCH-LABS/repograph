@@ -198,3 +198,48 @@ def test_review_discloses_unparseable_target_and_handles_empty_diff(tmp_path: Pa
     invalid = run_cli(repo, "impact", "--base=--help", "--json")
     assert invalid.returncode == 2
     assert "cannot resolve base commit" in json.loads(invalid.stdout)["error"]
+
+
+def test_review_separates_ambiguous_removed_methods_from_named_imports(tmp_path: Path):
+    repo = tmp_path
+
+    def git(*args: str) -> None:
+        subprocess.run(
+            ["git", "-c", "user.name=Reviewer", "-c", "user.email=review@example.invalid",
+             *args], cwd=repo, check=True, capture_output=True,
+        )
+
+    git("init", "-q")
+    service = repo / "service.py"
+    service.write_text(
+        "class OldStack:\n    def pop(self):\n        return 1\n\n"
+        "session = {}\n\ndef gone():\n    return 2\n", encoding="utf-8",
+    )
+    (repo / "caller.py").write_text(
+        "from service import session, gone as alias\n\n"
+        "def run():\n    session.pop('key')\n    alias()\n", encoding="utf-8",
+    )
+    git("add", ".")
+    git("commit", "-qm", "base")
+    service.write_text("class OldStack:\n    pass\n\nsession = {}\n", encoding="utf-8")
+
+    output = run_cli(repo, "impact", "--base", "HEAD", "--json")
+    assert output.returncode == 0, output.stderr
+    data = json.loads(output.stdout)
+    caller = next(d for d in data["direct_dependents"] if d["path"] == "caller.py")
+    removed_refs = {
+        reason["evidence"]["location"] for reason in caller["reasons"]
+        if reason["relation"] == "references-removed-symbol"
+    }
+    assert removed_refs == {"caller.py:5"}
+    spot = next(b for b in data["blind_spots"] if b["kind"] == "ambiguous-removed-symbol-references")
+    assert spot["count"] == 1
+    assert spot["items"][0]["evidence"]["location"] == "caller.py:4"
+    assert spot["items"][0]["qualified_name"] == "OldStack.pop"
+
+    markdown = run_cli(repo, "impact", "--base", "HEAD", "--markdown")
+    assert markdown.returncode == 0, markdown.stderr
+    findings, blind_spots = markdown.stdout.split("## Blind spots", 1)
+    assert "caller.py:5" in findings
+    assert "caller.py:4" not in findings
+    assert "caller.py:4" in blind_spots

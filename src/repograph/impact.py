@@ -364,12 +364,12 @@ def _baseline_removals(
             unavailable.append(path)
             continue
         seen = set(current_names.get(path, ()))
-        for symbol in parsed.symbols:
+        for symbol in sorted(parsed.symbols, key=lambda s: s.qualified_name != s.name):
             if symbol.name in seen:
                 continue
             seen.add(symbol.name)
             removed.append({
-                "name": symbol.name, "path": path,
+                "name": symbol.name, "qualified_name": symbol.qualified_name, "path": path,
                 "evidence": {"location": f"{path}:{symbol.start_line}", "commit": commit},
             })
     removed.sort(key=lambda item: (item["path"], item["name"]))
@@ -433,7 +433,7 @@ def analyze_impact(
         return {"error": "provide paths, a symbol, or --diff", "caveats": CAVEATS}
 
     indexed = {r["path"]: r for r in store.all_files()}
-    previous_symbols: dict[str, set[str]] = {}
+    previous_symbols: dict[str, dict[str, str]] = defaultdict(dict)
     if source == "git-diff" and auto_index:
         refresh = [
             p for p in target_paths
@@ -444,10 +444,9 @@ def analyze_impact(
             from .indexer import index_repository
 
             if base is None:
-                previous_symbols = {
-                    p: {s["name"] for s in _symbols_in_files(store, [p])}
-                    for p in refresh if p in indexed
-                }
+                old_symbols = _symbols_in_files(store, [p for p in refresh if p in indexed])
+                for s in sorted(old_symbols, key=lambda s: s["qualified_name"] != s["name"]):
+                    previous_symbols[s["path"]].setdefault(s["name"], s["qualified_name"])
             index_repository(root, settings=store.settings, only=set(refresh))
             indexed = {r["path"]: r for r in store.all_files()}
     missing = [p for p in target_paths if p not in indexed]
@@ -481,16 +480,17 @@ def analyze_impact(
         )
     else:
         removed_symbols = [
-            {"name": name, "path": p, "evidence": {"location": p}}
+            {"name": name, "qualified_name": names[name], "path": p, "evidence": {"location": p}}
             for p, names in sorted(previous_symbols.items()) if p in current_names
-            for name in sorted(names - current_names[p])
+            for name in sorted(names.keys() - current_names[p])
         ]
-    removed_by_path: dict[str, set[str]] = defaultdict(set)
+    removed_by_path: dict[str, dict[str, dict]] = defaultdict(dict)
     for item in removed_symbols:
-        removed_by_path[item["path"]].add(item["name"])
+        removed_by_path[item["path"]][item["name"]] = item
 
     # Direct dependents: static importers plus resolved reference sites.
     direct: dict[str, dict] = {}
+    ambiguous_removed_refs: list[dict] = []
     for p in target_paths:
         for imp in _importers(store, p):
             entry = direct.setdefault(imp["src"], {"path": imp["src"], "reasons": [],
@@ -503,20 +503,34 @@ def analyze_impact(
             })
             entry["confidences"].add(imp["confidence"])
         names = changed_symbol_names.get(p) if (changed_lines or source == "symbol") else None
-        gone = removed_by_path.get(p, set())
+        gone = removed_by_path.get(p, {})
         if names is not None:
-            names = set(names) | gone
+            names = set(names) | gone.keys()
         for ref in _ref_sites(store, p, names):
-            removed = ref["target_name"] in gone
+            removed = gone.get(ref["target_name"])
+            evidence = {"location": f"{ref['src']}:{ref['line']}"}
+            if removed and (
+                ref["method"] != "import-binding" or ref["kind"] != "call"
+                or removed["qualified_name"] != removed["name"]
+            ):
+                # A module-level import can bind an object whose attributes
+                # dispatch elsewhere. The module path and member spelling alone
+                # do not connect the call to a deleted definition.
+                ambiguous_removed_refs.append({
+                    "target": p, "symbol": removed["name"],
+                    "qualified_name": removed["qualified_name"], "method": ref["method"],
+                    "reference_kind": ref["kind"], "confidence": "inferred", "evidence": evidence,
+                })
+                continue
             entry = direct.setdefault(ref["src"], {"path": ref["src"], "reasons": [],
                                                    "confidences": set()})
-            conf = "confirmed" if removed and not comparison else ref["confidence"]
+            conf = ref["confidence"]
             entry["reasons"].append({
                 "relation": "references-removed-symbol" if removed else "references-changed-symbol",
                 "target": p, "symbol": ref["target_name"],
                 "line": ref["line"], "reference_kind": ref["kind"],
                 "method": ref["method"], "confidence": conf,
-                "evidence": {"location": f"{ref['src']}:{ref['line']}"},
+                "evidence": evidence,
             })
             entry["confidences"].add(conf)
 
@@ -853,6 +867,14 @@ def analyze_impact(
                         "Symbols present in the previous index of a changed file are gone after "
                         "refresh. Remaining call sites are listed as references-removed-symbol."),
             "items": [{"name": s["name"], "path": s["path"]} for s in removed_symbols[:50]],
+        })
+    if ambiguous_removed_refs:
+        blind.append({
+            "kind": "ambiguous-removed-symbol-references",
+            "count": len(ambiguous_removed_refs),
+            "message": ("These sites share a name and module with a removed definition. "
+                        "Their binding to that definition could not be established statically."),
+            "items": ambiguous_removed_refs[:50],
         })
 
     needles = {_stem(p) for p in target_paths if _stem(p)}
