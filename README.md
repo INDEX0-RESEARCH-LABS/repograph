@@ -107,6 +107,9 @@ For Python, the review also shows when a surviving definition loses an explicitl
 It reports whether the new signature makes that name positional-only or still accepts arbitrary
 keywords. Surviving direct named-import calls with written keywords appear as inferred findings.
 
+See the [timed review trial](research/TIMED_PR_REVIEW_TRIAL.md) for the methodology, findings,
+and wall times from regular and RepoGraph-assisted reviews of three public PRs.
+
 ## Find the tests a change reaches
 
 ```bash
