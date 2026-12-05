@@ -81,20 +81,26 @@ def build_server(root: str | Path) -> MCPServer:
             return {"error": f"{type(exc).__name__}: {exc}"}
 
     @server.tool(description=(
-        "Analyze the impact of changed files, a symbol, or the current git diff. "
+        "Analyze the impact of changed files, a symbol, or a Git diff against HEAD or a base ref. "
         "Returns direct and transitive dependents, related tests, routes, models, "
         "architecture notes, and explicit blind spots."
     ))
     def analyze_change_impact(paths: Optional[list[str]] = None,
                               symbol: Optional[str] = None, diff: bool = False,
-                              depth: int = 2, include_tests: bool = True) -> dict[str, Any]:
-        if not paths and not symbol and not diff:
-            return {"error": "provide paths, symbol, or diff=true"}
+                              depth: int = 2, include_tests: bool = True,
+                              base: Optional[str] = None, markdown: bool = False) -> dict[str, Any]:
+        if not paths and not symbol and not diff and base is None:
+            return {"error": "provide paths, a symbol, diff=true, or a base ref"}
         try:
             with _store(root) as store:
-                return analyze_impact(store, root, paths=paths, symbol=symbol, diff=diff,
-                                      depth=max(1, min(int(depth), 5)),
-                                      include_tests=bool(include_tests))
+                result = analyze_impact(store, root, paths=paths, symbol=symbol, diff=diff, base=base,
+                                        depth=max(1, min(int(depth), 5)),
+                                        include_tests=bool(include_tests))
+            if markdown and "error" not in result:
+                from .review import render_review
+
+                result["markdown"] = render_review(result)
+            return result
         except Exception as exc:
             return {"error": f"{type(exc).__name__}: {exc}"}
 

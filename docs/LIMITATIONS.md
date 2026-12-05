@@ -65,6 +65,10 @@ RepoGraph reports what static parsing can establish. It does not prove safety.
 - File size, total file count and parse scope are bounded. One parse failure does not abort the index.
 - SQL uses bound parameters. Only generated placeholder lists are interpolated.
 - User-supplied impact paths are resolved and must stay within the repository; escapes return an error.
+- Branch impact compares extracted symbol names in the same path. A move or rename can appear
+  as a removal. A file that cannot be parsed or read on either side has a comparison blind spot.
+  A wholly deleted file has no resolved edges in the current index. Inspect any surviving
+  callers manually using the deleted path and unresolved-import evidence.
 - The MCP server is read-only. It has no auth; HTTP mode is localhost by default and warns on non-loopback binds.
 - Index files are local and gitignored by convention (`.repograph/`).
 

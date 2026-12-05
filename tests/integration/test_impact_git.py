@@ -114,3 +114,30 @@ def test_git_timeout_returns_an_error_dict(repo: Path, monkeypatch: pytest.Monke
 
     assert changes["available"] is False
     assert "timed out" in changes["error"]
+
+
+def test_git_changes_includes_binary_and_mode_only_changes(repo: Path):
+    (repo / "file.bin").write_bytes(b"\x00original")
+    script = repo / "script.py"
+    script.write_text("def run():\n    pass\n", encoding="utf-8")
+    _init(repo)
+    (repo / "file.bin").write_bytes(b"\x00modified")
+    _git(repo, "update-index", "--chmod=+x", "script.py")
+    script.chmod(0o755)
+
+    changes = git_changes(repo)
+
+    assert changes["paths"] == ["file.bin", "script.py"]
+    assert changes["lines"] == {}
+
+
+def test_source_lines_that_look_like_diff_headers_are_not_paths(repo: Path):
+    target = repo / "sample.py"
+    target.write_text('data = """\nold\n"""\n', encoding="utf-8")
+    _init(repo)
+    target.write_text('data = """\n++ phantom.py\n"""\n', encoding="utf-8")
+
+    changes = git_changes(repo)
+
+    assert changes["paths"] == ["sample.py"]
+    assert changes["lines"] == {"sample.py": [2]}

@@ -78,9 +78,12 @@ Returns `definitions` and resolved `references`. Each reference includes `path`,
 {"paths": ["src/payments/refund.py"], "depth": 2}
 {"symbol": "SubscriptionService.cancel", "depth": 2}
 {"diff": true, "depth": 2}
+{"base": "origin/main", "markdown": true}
 ```
 
-Exactly one of paths/symbol/diff is normally used. Returns:
+Use paths, a symbol, or a Git comparison. `base` implies a Git comparison against the current
+worktree and includes local changes. `markdown: true` adds a review brief to the structured result.
+Returns:
 
 - `target` — paths, symbols, changed lines, deleted files, missing files;
 - `direct_dependents` — import and reference evidence with confidence;

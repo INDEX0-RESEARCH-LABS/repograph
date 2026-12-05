@@ -25,6 +25,7 @@ flowchart LR
 | `store.py` | SQLite schema, transactions, evidence queries |
 | `query.py` | Search, graph traversal, cycles, architecture, status, doc mentions |
 | `impact.py` | Change-impact analysis, git diff parsing, blind spots |
+| `review.py` | Markdown rendering of impact evidence and display limits |
 | `cli.py` | Typer commands |
 | `mcp_server.py` | Six read-only MCP tools |
 

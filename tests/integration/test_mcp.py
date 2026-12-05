@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -65,10 +66,26 @@ async def _exercise(repo: Path) -> dict:
 
             bad = _payload(await session.call_tool("analyze_change_impact", {}))
             assert "error" in bad
+
+            review = _payload(await session.call_tool(
+                "analyze_change_impact", {"base": "HEAD", "markdown": True}))
+            assert review["target"]["diff"]["base"] == "HEAD"
+            assert review["changed_files"] == ["src/shop/services/subscription.py"]
+            assert "# RepoGraph impact review" in review["markdown"]
+            assert "## Blind spots" in review["markdown"]
             return {"tools": tools}
 
 
 def test_mcp_stdio_server_exposes_and_answers(repo: Path):
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Reviewer", "-c", "user.email=review@example.invalid",
+         "commit", "-qm", "base"], cwd=repo, check=True,
+    )
+    service = repo / "src/shop/services/subscription.py"
+    content = service.read_text(encoding="utf-8")
+    service.write_text(content.replace('"cancelled"', '"inactive"'), encoding="utf-8")
     index_repository(repo)
     result = asyncio.run(asyncio.wait_for(_exercise(repo), timeout=90))
     assert EXPECTED_TOOLS <= result["tools"]

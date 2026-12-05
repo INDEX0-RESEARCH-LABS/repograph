@@ -89,6 +89,20 @@ That is the loop. Re-index after you edit: `repograph index . && repograph impac
 
 If `repograph` is not found, activate the venv (`source .venv/bin/activate`). These commands only read files.
 
+## Review a branch before opening a PR
+
+```bash
+repograph impact --base origin/main --markdown
+```
+
+This compares the commit currently named by `origin/main` with your worktree, including staged,
+unstaged and untracked changes. Use `--base "$(git merge-base HEAD origin/main)"` to compare from
+the branches' common ancestor. The report prints the exact base and HEAD commits.
+
+Start with any surviving calls to removed symbols. The report shows where the symbol was defined
+at the base, where it is still referenced now, and related routes and tests. Route findings are
+heuristic. Use `--json` for structured evidence and read the blind spots before acting on either output.
+
 ## Find the tests a change reaches
 
 ```bash

@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format is based on 
 
 ### Added
 
+- `impact --base <ref>` compares the worktree against a Git commit. Removed symbol names come
+  from the base's source blobs, with locations for surviving resolved references. Use
+  `--markdown` for a review report that includes route evidence paths, tests and blind spots.
 - `impact --auto-index/--no-auto-index`: with `--diff`, changed files are re-extracted before analysis (default on); disabling it leaves stale rows visible as `index-stale`.
 - Every capped impact list now carries a true total and a `truncated` flag, and a capped result adds an `output-truncated` blind spot naming the lists that were cut.
 - `repo_health` in impact output holds repository-wide unresolved/dynamic import counts, separate from the blind spots that apply to the change.

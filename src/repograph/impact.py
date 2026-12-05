@@ -7,6 +7,7 @@ as safety. Every relationship carries its extractor, location and confidence.
 from __future__ import annotations
 
 import json
+import os
 import posixpath
 import re
 import subprocess
@@ -29,15 +30,17 @@ CAVEATS = [
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
-def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
+def _git(root: Path, *args: str, binary: bool = False) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(
-            ["git", "-C", str(root), "-c", "core.quotepath=false", *args],
-            capture_output=True, text=True, timeout=60, check=False,
+            ["git", "-C", str(root), "-c", "core.quotepath=false", "-c", "core.fsmonitor=false", *args],
+            capture_output=True, text=not binary,
+            errors=None if binary else "surrogateescape", timeout=60, check=False,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
         )
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(
-            args=[str(a) for a in args], returncode=124, stdout="",
+            args=[str(a) for a in args], returncode=124, stdout=b"" if binary else "",
             stderr="git timed out after 60 seconds",
         )
 
@@ -67,7 +70,8 @@ def git_changes(root: Path, base: str = "HEAD") -> dict:
                  else "not a git repository")
         return {"available": False, "error": error, "paths": [], "lines": {},
                 "deleted": [], "untracked": []}
-    diff = _git(root, "diff", "--unified=0", "--no-color", "--no-prefix",
+    diff = _git(root, "diff", "--unified=0", "--no-color", "--no-prefix", "--relative",
+                "--no-ext-diff", "--no-textconv",
                 "--no-renames", base, "--")
     if diff.returncode != 0:
         return {"available": False, "error": diff.stderr.strip()[:300] or "git diff failed",
@@ -78,18 +82,23 @@ def git_changes(root: Path, base: str = "HEAD") -> dict:
     changed: set[str] = set()
     current: str | None = None
     old_path: str | None = None
-    for raw in diff.stdout.splitlines():
-        if raw.startswith("--- "):
+    in_hunks = False
+    for raw in diff.stdout.split("\n"):
+        if raw.startswith("diff --git "):
+            in_hunks = False
+            current = old_path = None
+        elif not in_hunks and raw.startswith("--- "):
             old_path = _diff_path(raw[4:].split("\t", 1)[0])
-        elif raw.startswith("+++ "):
+        elif not in_hunks and raw.startswith("+++ "):
             current = _diff_path(raw[4:].split("\t", 1)[0])
             if current is None and old_path:
                 deleted.add(old_path)
             elif current:
                 changed.add(current)
-        elif raw.startswith("@@ ") and current:
+        elif raw.startswith("@@ "):
+            in_hunks = True
             m = _HUNK_RE.match(raw)
-            if m:
+            if m and current:
                 start = int(m.group(1))
                 count = int(m.group(2)) if m.group(2) is not None else 1
                 if count == 0:
@@ -100,9 +109,22 @@ def git_changes(root: Path, base: str = "HEAD") -> dict:
                     for n in range(start, start + count):
                         lines[current].add(n)
 
-    untracked = [
-        p for p in _git(root, "ls-files", "--others", "--exclude-standard", "-z").stdout.split("\0") if p
-    ]
+    # Name-status also covers binary, mode-only and empty-file changes,
+    # which may have no patch header or hunks.
+    status = _git(root, "diff", "--name-status", "-z", "--relative", "--no-renames",
+                  "--no-ext-diff", "--no-textconv", base, "--")
+    others = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
+    failed = next((r for r in (status, others) if r.returncode), None)
+    if failed is not None:
+        return {"available": False, "error": failed.stderr.strip()[:300] or "git file listing failed",
+                "paths": [], "lines": {}, "deleted": [], "untracked": []}
+    files = iter(status.stdout.rstrip("\0").split("\0")) if status.stdout else iter(())
+    for kind, path in zip(files, files):
+        if kind == "D":
+            deleted.add(path)
+        else:
+            changed.add(path)
+    untracked = [p for p in others.stdout.split("\0") if p]
     # The index directory is our own artifact. Users who have not gitignored it
     # would otherwise see it reported as a changed file, and the SQLite WAL adds
     # a new path on every index run.
@@ -115,7 +137,7 @@ def git_changes(root: Path, base: str = "HEAD") -> dict:
         "available": True,
         "paths": paths,
         "lines": {k: sorted(v) for k, v in lines.items()},
-        "deleted": sorted(deleted - set(paths)),
+        "deleted": sorted(p for p in deleted - set(paths) if not p.startswith(own)),
         "untracked": untracked,
     }
 
@@ -297,6 +319,63 @@ def _ref_sites(store: Store, path: str, symbol_names: set[str] | None) -> list[d
     return out
 
 
+def _baseline_removals(
+    store: Store, root: Path, commit: str, paths: list[str], deleted: list[str],
+    current_names: dict[str, set[str]],
+) -> tuple[list[dict], list[str]]:
+    from .extract import extract
+    from .scanner import detect_language
+
+    languages = {
+        path: lang for path in sorted(set(paths) | set(deleted))
+        if not store.settings.is_excluded(path) and (lang := detect_language(path))
+    }
+    if not languages:
+        return [], []
+    tree = _git(root, "ls-tree", "-r", "-l", "-z", commit)
+    if tree.returncode:
+        return [], list(languages)
+
+    deleted_paths = set(deleted)
+    parse_errors = {row["path"] for row in store.all_files() if not row["parsed"]}
+    removed = []
+    unavailable = []
+    for entry in tree.stdout.split("\0"):
+        if not entry:
+            continue
+        metadata, path = entry.split("\t", 1)
+        if path not in languages:
+            continue
+        mode, kind, oid, size = metadata.split()
+        if (mode not in {"100644", "100755"} or kind != "blob"
+                or int(size) > store.settings.max_file_bytes
+                or (path not in deleted_paths and path in parse_errors)):
+            unavailable.append(path)
+            continue
+        if path not in current_names and path not in deleted_paths:
+            unavailable.append(path)
+            continue
+        blob = _git(root, "cat-file", "blob", oid, binary=True)
+        if blob.returncode:
+            unavailable.append(path)
+            continue
+        parsed = extract(path, languages[path], blob.stdout)
+        if parsed.errors:
+            unavailable.append(path)
+            continue
+        seen = set(current_names.get(path, ()))
+        for symbol in parsed.symbols:
+            if symbol.name in seen:
+                continue
+            seen.add(symbol.name)
+            removed.append({
+                "name": symbol.name, "path": path,
+                "evidence": {"location": f"{path}:{symbol.start_line}", "commit": commit},
+            })
+    removed.sort(key=lambda item: (item["path"], item["name"]))
+    return removed, sorted(unavailable)
+
+
 def analyze_impact(
     store: Store,
     root: Path,
@@ -304,6 +383,7 @@ def analyze_impact(
     paths: list[str] | None = None,
     symbol: str | None = None,
     diff: bool = False,
+    base: str | None = None,
     depth: int = 2,
     include_tests: bool = True,
     auto_index: bool = True,
@@ -315,9 +395,21 @@ def analyze_impact(
     diff_info: dict | None = None
     target_paths: list[str] = []
 
-    if diff:
+    if base is not None and (paths or symbol):
+        return {"error": "--base requires a Git diff without explicit paths or symbol", "caveats": CAVEATS}
+    comparison = {}
+    if diff or base is not None:
         source = "git-diff"
-        diff_info = git_changes(root)
+        if base is not None:
+            revision = _git(root, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}")
+            if revision.returncode:
+                return {"error": f"cannot resolve base commit: {base}", "caveats": CAVEATS}
+            head = _git(root, "rev-parse", "--verify", "HEAD")
+            if head.returncode:
+                return {"error": "cannot resolve HEAD", "caveats": CAVEATS}
+            comparison = {"base": base, "base_commit": revision.stdout.strip(),
+                          "head_commit": head.stdout.strip(), "target": "worktree"}
+        diff_info = git_changes(root, comparison.get("base_commit", "HEAD"))
         if not diff_info["available"]:
             return {"error": diff_info["error"], "caveats": CAVEATS}
         target_paths = list(diff_info["paths"])
@@ -342,7 +434,7 @@ def analyze_impact(
 
     indexed = {r["path"]: r for r in store.all_files()}
     previous_symbols: dict[str, set[str]] = {}
-    if diff and auto_index:
+    if source == "git-diff" and auto_index:
         refresh = [
             p for p in target_paths
             if p not in deleted
@@ -351,10 +443,11 @@ def analyze_impact(
         if refresh:
             from .indexer import index_repository
 
-            previous_symbols = {
-                p: {s["name"] for s in _symbols_in_files(store, [p])}
-                for p in refresh if p in indexed
-            }
+            if base is None:
+                previous_symbols = {
+                    p: {s["name"] for s in _symbols_in_files(store, [p])}
+                    for p in refresh if p in indexed
+                }
             index_repository(root, settings=store.settings, only=set(refresh))
             indexed = {r["path"]: r for r in store.all_files()}
     missing = [p for p in target_paths if p not in indexed]
@@ -377,14 +470,21 @@ def analyze_impact(
     changed_symbol_names: dict[str, set[str]] = defaultdict(set)
     for s in changed_symbols:
         changed_symbol_names[s["path"]].add(s["name"])
-    current_names: dict[str, set[str]] = defaultdict(set)
+    current_names: dict[str, set[str]] = {p: set() for p in set(target_paths) - set(stale)}
     for s in symbols_in_targets:
-        current_names[s["path"]].add(s["name"])
-    removed_symbols = [
-        {"name": name, "path": p, "evidence": {"location": p}}
-        for p, names in sorted(previous_symbols.items())
-        for name in sorted(names - current_names.get(p, set()))
-    ]
+        if s["path"] in current_names:
+            current_names[s["path"]].add(s["name"])
+    baseline_unavailable: list[str] = []
+    if comparison:
+        removed_symbols, baseline_unavailable = _baseline_removals(
+            store, root, comparison["base_commit"], target_paths + missing, deleted, current_names,
+        )
+    else:
+        removed_symbols = [
+            {"name": name, "path": p, "evidence": {"location": p}}
+            for p, names in sorted(previous_symbols.items()) if p in current_names
+            for name in sorted(names - current_names[p])
+        ]
     removed_by_path: dict[str, set[str]] = defaultdict(set)
     for item in removed_symbols:
         removed_by_path[item["path"]].add(item["name"])
@@ -410,7 +510,7 @@ def analyze_impact(
             removed = ref["target_name"] in gone
             entry = direct.setdefault(ref["src"], {"path": ref["src"], "reasons": [],
                                                    "confidences": set()})
-            conf = "confirmed" if removed else ref["confidence"]
+            conf = "confirmed" if removed and not comparison else ref["confidence"]
             entry["reasons"].append({
                 "relation": "references-removed-symbol" if removed else "references-changed-symbol",
                 "target": p, "symbol": ref["target_name"],
@@ -425,6 +525,8 @@ def analyze_impact(
 
     direct_list = []
     for entry in sorted(direct.values(), key=lambda e: e["path"]):
+        if comparison:
+            entry["reasons"].sort(key=lambda r: r["relation"] != "references-removed-symbol")
         direct_list.append({
             "path": entry["path"],
             "confidence": _conf(entry["confidences"]),
@@ -437,6 +539,8 @@ def analyze_impact(
     # weakest hop on it, and `via` is the whole chain back to a changed file,
     # not just the edge that happened to discover the node.
     edges = store.file_edges()
+    if comparison:
+        edges.sort(key=lambda e: (e["src"], e["dst"], e["line"], e["method"], e["module"]))
     reverse: dict[str, list[dict]] = defaultdict(list)
     for e in edges:
         reverse[e["dst"]].append(e)
@@ -572,6 +676,13 @@ def analyze_impact(
         "reason": "route-defined-in-changed-or-dependent-file",
         "evidence": {"extractor": r["framework"], "location": f"{r['file']}:{r['line']}"},
     } for r in route_rows]
+    if comparison:
+        for route in affected_routes:
+            chain = transitive.get(route["file"], {}).get("chain", [])
+            route["via"] = [
+                {**step, "evidence": {"location": f"{step['from']}:{step['line']}"}}
+                for step in chain
+            ]
     routes_total = len(affected_routes)
     affected_routes = affected_routes[:100]
 
@@ -720,13 +831,26 @@ def analyze_impact(
                       "message": "Files with parse errors contribute no symbols or edges anywhere in the index."})
     if deleted:
         blind.append({"kind": "deleted-files", "count": len(deleted),
-                      "message": "Deleted files have no current symbols; impact is based on remaining importers only.",
+                      "message": ("Deleted files have no current symbols or resolved current edges. "
+                                  "Inspect unresolved imports and remaining call sites manually."
+                                  if comparison else
+                                  "Deleted files have no current symbols; impact is based on remaining importers only."),
                       "items": deleted[:20]})
+    if baseline_unavailable:
+        blind.append({
+            "kind": "baseline-symbols-unavailable",
+            "count": len(baseline_unavailable),
+            "message": "RepoGraph could not compare symbols in these files across both sides.",
+            "items": baseline_unavailable[:50],
+        })
     if removed_symbols:
         blind.append({
             "kind": "removed-symbols",
             "count": len(removed_symbols),
-            "message": ("Symbols present in the previous index of a changed file are gone after "
+            "message": ("Names present at the base commit are absent from their current file. "
+                        "Resolved surviving references are listed as references-removed-symbol."
+                        if comparison else
+                        "Symbols present in the previous index of a changed file are gone after "
                         "refresh. Remaining call sites are listed as references-removed-symbol."),
             "items": [{"name": s["name"], "path": s["path"]} for s in removed_symbols[:50]],
         })
@@ -755,9 +879,10 @@ def analyze_impact(
             "symbols_truncated": symbols_total > 200,
             "changed_lines": changed_lines,
             "removed_symbols": removed_symbols[:50],
+            "removed_symbols_total": len(removed_symbols),
             "deleted": deleted,
             "missing_from_index": missing,
-            "diff": {k: v for k, v in (diff_info or {}).items() if k in ("untracked",)} if diff_info else None,
+            "diff": {"untracked": diff_info["untracked"], **comparison} if diff_info else None,
         },
         "changed_files": target_paths,
         "direct_dependents": direct_list,

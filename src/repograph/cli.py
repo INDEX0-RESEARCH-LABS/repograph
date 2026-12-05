@@ -173,6 +173,8 @@ def impact(
     path: Optional[Path] = typer.Option(None, "--root", help="Repository root."),
     symbol: Optional[str] = typer.Option(None, "--symbol", help="Analyze a symbol instead of files."),
     diff: bool = typer.Option(False, "--diff", help="Use the current git worktree diff."),
+    base: Optional[str] = typer.Option(None, "--base", help="Compare the worktree against this Git commit."),
+    markdown: bool = typer.Option(False, "--markdown", help="Render a shareable Markdown review."),
     depth: int = typer.Option(2, "--depth", min=1, max=5),
     tests: bool = typer.Option(True, "--tests/--no-tests"),
     auto_index: bool = typer.Option(
@@ -182,13 +184,16 @@ def impact(
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Estimate what a change can affect, with evidence and confidence."""
+    if as_json and markdown:
+        typer.echo("error: choose either --json or --markdown", err=True)
+        raise typer.Exit(2)
     root = _root(path)
     if ensure_index(root):
         typer.echo("index was stale; re-indexed.", err=True)
     store, _ = _open_store(root)
     with store:
         data = analyze_impact(store, root, paths=list(paths or []), symbol=symbol,
-                              diff=diff, depth=depth, include_tests=tests,
+                              diff=diff, base=base, depth=depth, include_tests=tests,
                               auto_index=auto_index)
     if as_json:
         _emit(data, True)
@@ -200,7 +205,23 @@ def impact(
         for c in data.get("candidates", []):
             typer.echo(f"  candidate: {c['qualified_name']} ({c['path']}:{c['kind']})", err=True)
         raise typer.Exit(2)
+    if markdown:
+        from .review import render_review
+
+        typer.echo(render_review(data), nl=False)
+        return
     target = data["target"]
+    if base is not None:
+        comparison = target["diff"]
+        typer.echo(f"base {comparison['base']}: {comparison['base_commit']}")
+        typer.echo(f"worktree (including local changes), HEAD: {comparison['head_commit']}")
+        if target["removed_symbols_total"]:
+            typer.echo(f"removed symbols ({target['removed_symbols_total']}):")
+            for item in target["removed_symbols"][:10]:
+                typer.echo(f"  {item['name']}  {item['evidence']['location']}")
+            omitted = target["removed_symbols_total"] - min(10, len(target["removed_symbols"]))
+            if omitted:
+                typer.echo(f"  {omitted} more. See --markdown or --json.")
     typer.echo(f"changed files ({len(data['changed_files'])}): {', '.join(data['changed_files']) or '-'}")
     typer.echo(f"changed symbols: {data['summary']['changed_symbols']}")
     for s in target["symbols"][:10]:

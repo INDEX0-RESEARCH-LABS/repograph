@@ -118,3 +118,83 @@ def test_setup_records_a_working_command(repo: Path, tmp_path: Path):
 
     again = run_cli(repo, "setup", str(repo), "--yes")
     assert "already configured" in again.stdout
+
+
+def test_impact_reviews_committed_removal_from_a_fresh_checkout(tmp_path: Path):
+    repo = tmp_path / "project"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Reviewer", "-c", "user.email=review@example.invalid",
+             *args], cwd=repo, text=True,
+        ).strip()
+
+    git("init", "-q")
+    (repo / "service.py").write_text(
+        "def keep():\n    return 1\n\ndef removed():\n    return 2\n", encoding="utf-8")
+    (repo / "client").mkdir()
+    (repo / "client" / "__init__.py").touch()
+    (repo / "client" / "worker.py").write_text(
+        "from service import removed\n\ndef run():\n    return removed()\n", encoding="utf-8")
+    (repo / "api.py").write_text(
+        'from client.worker import run\n\n@app.post("/jobs")\ndef jobs():\n    return run()\n',
+        encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    baseline = git("rev-parse", "HEAD")
+    git("branch", "review-base")
+    (repo / "service.py").write_text("def keep():\n    return 1\n", encoding="utf-8")
+    git("add", "service.py")
+    git("commit", "-qm", "remove service function")
+
+    args = ("impact", "--base", "review-base")
+    first = run_cli(repo, *args, "--markdown")
+    assert first.returncode == 0, first.stderr
+    assert baseline in first.stdout
+    assert "[confirmed] `client/worker.py:4`" in first.stdout
+    assert "`service.py:4`" in first.stdout
+    assert "[heuristic] `POST /jobs`" in first.stdout
+    assert "`api.py:1` → `client/worker.py:1`" in first.stdout
+    assert "Blind spots" in first.stdout
+
+    assert run_cli(repo, "index", "--force").returncode == 0
+    assert run_cli(repo, *args, "--markdown").stdout == first.stdout
+    result = run_cli(repo, *args, "--json")
+    assert result.returncode == 0, result.stderr
+    data = json.loads(result.stdout)
+    assert data["schema_version"] == 1
+    assert data["target"]["diff"]["base_commit"] == baseline
+    assert data["target"]["removed_symbols"][0]["name"] == "removed"
+    assert any(r["relation"] == "references-removed-symbol" and r["confidence"] == "confirmed"
+               and r["evidence"]["location"] == "client/worker.py:4"
+               for d in data["direct_dependents"] for r in d["reasons"])
+
+
+def test_review_discloses_unparseable_target_and_handles_empty_diff(tmp_path: Path):
+    repo = tmp_path
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    service = repo / "service.py"
+    service.write_text("def keep():\n    return 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Reviewer", "-c", "user.email=review@example.invalid",
+         "commit", "-qm", "base"], cwd=repo, check=True,
+    )
+
+    empty = run_cli(repo, "impact", "--base", "HEAD", "--markdown")
+    assert empty.returncode == 0, empty.stderr
+    assert "## Changed files (0)" in empty.stdout
+    assert "Absence of static evidence does not establish safety." in empty.stdout
+
+    service.write_text("def keep(:\n", encoding="utf-8")
+    partial = run_cli(repo, "impact", "--base", "HEAD", "--json")
+    assert partial.returncode == 0, partial.stderr
+    data = json.loads(partial.stdout)
+    assert data["target"]["removed_symbols"] == []
+    assert next(b for b in data["blind_spots"]
+                if b["kind"] == "baseline-symbols-unavailable")["items"] == ["service.py"]
+
+    invalid = run_cli(repo, "impact", "--base=--help", "--json")
+    assert invalid.returncode == 2
+    assert "cannot resolve base commit" in json.loads(invalid.stdout)["error"]
