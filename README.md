@@ -103,6 +103,10 @@ Start with any surviving calls to removed symbols. The report shows where the sy
 at the base, where it is still referenced now, and related routes and tests. Route findings are
 heuristic. Use `--json` for structured evidence and read the blind spots before acting on either output.
 
+For Python, the review also shows when a surviving definition loses an explicitly named keyword.
+It reports whether the new signature makes that name positional-only or still accepts arbitrary
+keywords. Surviving direct named-import calls with written keywords appear as inferred findings.
+
 ## Find the tests a change reaches
 
 ```bash

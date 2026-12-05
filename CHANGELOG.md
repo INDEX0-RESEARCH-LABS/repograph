@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format is based on 
 
 ### Added
 
+- Python branch reviews report removed explicit keyword parameters, old and current locations,
+  and inferred calls through direct named imports. Catch-all keywords and call coverage limits
+  are shown in the report.
 - `impact --base <ref>` compares the worktree against a Git commit. Removed symbol names come
   from the base's source blobs, with locations for surviving resolved references. Use
   `--markdown` for a review report that includes route evidence paths, tests and blind spots.

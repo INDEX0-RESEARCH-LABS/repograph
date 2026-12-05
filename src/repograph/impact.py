@@ -306,7 +306,7 @@ def _importers(store: Store, path: str) -> list[dict]:
 
 def _ref_sites(store: Store, path: str, symbol_names: set[str] | None) -> list[dict]:
     rows = store.conn.execute(
-        """SELECT r.name, r.target_name, r.line, r.kind, r.confidence, r.method, s.path AS src
+        """SELECT r.name, r.target_name, r.line, r.col, r.kind, r.confidence, r.method, s.path AS src
            FROM refs r JOIN files s ON s.id=r.file_id JOIN files t ON t.id=r.target_file_id
            WHERE t.path=? AND s.path != t.path ORDER BY s.path, r.line""",
         (path,),
@@ -322,24 +322,27 @@ def _ref_sites(store: Store, path: str, symbol_names: set[str] | None) -> list[d
 def _baseline_removals(
     store: Store, root: Path, commit: str, paths: list[str], deleted: list[str],
     current_names: dict[str, set[str]],
-) -> tuple[list[dict], list[str]]:
+) -> tuple[list[dict], list[str], list[dict], list[str]]:
     from .extract import extract
-    from .scanner import detect_language
+    from .python_signatures import compare_keywords
+    from .scanner import detect_language, read_source
 
     languages = {
         path: lang for path in sorted(set(paths) | set(deleted))
         if not store.settings.is_excluded(path) and (lang := detect_language(path))
     }
     if not languages:
-        return [], []
+        return [], [], [], []
     tree = _git(root, "ls-tree", "-r", "-l", "-z", commit)
     if tree.returncode:
-        return [], list(languages)
+        return [], list(languages), [], []
 
     deleted_paths = set(deleted)
     parse_errors = {row["path"] for row in store.all_files() if not row["parsed"]}
     removed = []
     unavailable = []
+    keywords = []
+    signature_unavailable = []
     for entry in tree.stdout.split("\0"):
         if not entry:
             continue
@@ -372,8 +375,60 @@ def _baseline_removals(
                 "name": symbol.name, "qualified_name": symbol.qualified_name, "path": path,
                 "evidence": {"location": f"{path}:{symbol.start_line}", "commit": commit},
             })
+        if languages[path] == "python" and path not in deleted_paths:
+            current = read_source(root, path, store.settings)
+            if current is None:
+                signature_unavailable.append(path)
+                continue
+            try:
+                changes, ambiguous = compare_keywords(path, blob.stdout, current, commit)
+            except (SyntaxError, ValueError, RecursionError):
+                signature_unavailable.append(path)
+            else:
+                keywords.extend(changes)
+                signature_unavailable.extend(f"{path}:{name}" for name in ambiguous)
     removed.sort(key=lambda item: (item["path"], item["name"]))
-    return removed, sorted(unavailable)
+    keywords.sort(key=lambda item: (item["path"], item["qualified_name"], item["parameter"]))
+    return removed, sorted(unavailable), keywords, sorted(signature_unavailable)
+
+
+def _removed_keyword_calls(store: Store, root: Path, parameters: list[dict]) -> list[dict]:
+    from .python_signatures import written_keyword_calls
+    from .scanner import read_source
+
+    changes: dict[str, dict[str, dict[str, dict]]] = defaultdict(lambda: defaultdict(dict))
+    for item in parameters:
+        name = item["qualified_name"]
+        # Method dispatch and re-exports do not identify an exact receiver.
+        if "." not in name:
+            changes[item["path"]][name][item["parameter"]] = item
+    parsed: dict[str, dict] = {}
+    results = []
+    for target, functions in sorted(changes.items()):
+        for ref in _ref_sites(store, target, set(functions)):
+            if ref["method"] != "import-binding" or ref["kind"] != "call":
+                continue
+            path = ref["src"]
+            if path not in parsed:
+                parsed[path] = {}
+                data = read_source(root, path, store.settings)
+                if data is not None:
+                    try:
+                        parsed[path] = written_keyword_calls(data, path)
+                    except (SyntaxError, ValueError, RecursionError):
+                        continue
+            keywords = parsed[path].get((ref["line"], ref["col"], ref["name"]), {})
+            affected = functions[ref["target_name"]]
+            for keyword in sorted(keywords.keys() & affected.keys()):
+                results.append({
+                    "path": path, "qualified_name": ref["target_name"], "target": target,
+                    "parameter": keyword, "change": affected[keyword]["change"],
+                    "relation": "uses-removed-keyword", "confidence": "inferred",
+                    "method": "python-named-import-keyword",
+                    "evidence": {"location": f"{path}:{keywords[keyword]}"},
+                    "parameter_evidence": affected[keyword]["evidence"],
+                })
+    return results
 
 
 def analyze_impact(
@@ -474,8 +529,10 @@ def analyze_impact(
         if s["path"] in current_names:
             current_names[s["path"]].add(s["name"])
     baseline_unavailable: list[str] = []
+    removed_keywords: list[dict] = []
+    unverified_signatures: list[str] = []
     if comparison:
-        removed_symbols, baseline_unavailable = _baseline_removals(
+        removed_symbols, baseline_unavailable, removed_keywords, unverified_signatures = _baseline_removals(
             store, root, comparison["base_commit"], target_paths + missing, deleted, current_names,
         )
     else:
@@ -484,6 +541,7 @@ def analyze_impact(
             for p, names in sorted(previous_symbols.items()) if p in current_names
             for name in sorted(names.keys() - current_names[p])
         ]
+    keyword_calls = _removed_keyword_calls(store, root, removed_keywords)
     removed_by_path: dict[str, dict[str, dict]] = defaultdict(dict)
     for item in removed_symbols:
         removed_by_path[item["path"]][item["name"]] = item
@@ -741,6 +799,8 @@ def analyze_impact(
     truncated_lists = [
         name for name, total, cap in (
             ("symbols", symbols_total, 200),
+            ("removed_keyword_parameters", len(removed_keywords), 50),
+            ("removed_keyword_calls", len(keyword_calls), 100),
             ("transitive_dependents", transitive_total, 200),
             ("related_tests", related_tests_total, 50),
             ("affected_routes", routes_total, 100),
@@ -868,6 +928,21 @@ def analyze_impact(
                         "refresh. Remaining call sites are listed as references-removed-symbol."),
             "items": [{"name": s["name"], "path": s["path"]} for s in removed_symbols[:50]],
         })
+    if unverified_signatures:
+        blind.append({
+            "kind": "keyword-signatures-unavailable",
+            "count": len(unverified_signatures),
+            "message": "Python signatures could not be compared where parsing or definition identity was ambiguous.",
+            "items": unverified_signatures[:50],
+        })
+    if removed_keywords:
+        blind.append({
+            "kind": "removed-keyword-call-coverage",
+            "count": len(removed_keywords),
+            "message": ("Keyword call checks cover written keywords in direct named-import calls. "
+                        "Method dispatch, inherited constructors, re-exports, same-file calls, "
+                        "unpacked keyword dictionaries and external callers may go unreported."),
+        })
     if ambiguous_removed_refs:
         blind.append({
             "kind": "ambiguous-removed-symbol-references",
@@ -902,11 +977,15 @@ def analyze_impact(
             "changed_lines": changed_lines,
             "removed_symbols": removed_symbols[:50],
             "removed_symbols_total": len(removed_symbols),
+            "removed_keyword_parameters": removed_keywords[:50],
+            "removed_keyword_parameters_total": len(removed_keywords),
             "deleted": deleted,
             "missing_from_index": missing,
             "diff": {"untracked": diff_info["untracked"], **comparison} if diff_info else None,
         },
         "changed_files": target_paths,
+        "removed_keyword_calls": keyword_calls[:100],
+        "removed_keyword_calls_total": len(keyword_calls),
         "direct_dependents": direct_list,
         "transitive_dependents": transitive_list[:200],
         "transitive_dependents_total": transitive_total,

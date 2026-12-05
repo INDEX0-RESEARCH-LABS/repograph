@@ -47,6 +47,24 @@ def render_review(data: dict) -> str:
             origin = _code(baseline_locations.get((reason["target"], reason["symbol"]), reason["target"]))
             removed_calls.append(f"- [{reason['confidence']}] {location} references {symbol}, defined at {origin} before the change.")
     section("References to removed symbols", removed_calls)
+    if comparison and "base_commit" in comparison:
+        section("Calls using removed keywords", [
+            f"- [{c['confidence']}] {_code(c['evidence']['location'])} passes "
+            f"{_code(c['parameter'] + '=')} to {_code(c['qualified_name'])} in {_code(c['target'])}."
+            for c in data["removed_keyword_calls"]
+        ], data["removed_keyword_calls_total"])
+        keyword_notes = {
+            "absorbed-by-kwargs": " The current signature still accepts arbitrary keywords.",
+            "positional-only": " The name is positional-only in the current signature.",
+            "removed": "",
+        }
+        section("Removed keyword parameters", [
+            f"- [{p['confidence']}] {_code(p['qualified_name'])} lost explicit keyword "
+            f"{_code(p['parameter'] + '=')} at {_code(p['evidence']['location'])} in the base. "
+            f"Current definition {_code(p['current_evidence']['location'])}."
+            + keyword_notes[p["change"]]
+            for p in target["removed_keyword_parameters"]
+        ], target["removed_keyword_parameters_total"])
     section("Removed symbols", [
         f"- {_code(s['qualified_name'])} at {_code(s['evidence']['location'])} before the change."
         for s in removals

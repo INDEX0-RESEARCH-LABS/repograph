@@ -215,6 +215,13 @@ def impact(
         comparison = target["diff"]
         typer.echo(f"base {comparison['base']}: {comparison['base_commit']}")
         typer.echo(f"worktree (including local changes), HEAD: {comparison['head_commit']}")
+        if target["removed_keyword_parameters_total"]:
+            typer.echo(f"removed keyword parameters ({target['removed_keyword_parameters_total']}):")
+            for item in target["removed_keyword_parameters"][:10]:
+                typer.echo(f"  [{item['confidence']}] {item['qualified_name']} {item['parameter']}="
+                           f"  {item['evidence']['location']} (base, {item['change']})")
+            typer.echo(f"calls using removed keywords ({data['removed_keyword_calls_total']})"
+                       "  See --markdown or --json for evidence.")
         if target["removed_symbols_total"]:
             typer.echo(f"removed symbols ({target['removed_symbols_total']}):")
             for item in target["removed_symbols"][:10]:

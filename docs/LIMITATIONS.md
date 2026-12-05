@@ -72,6 +72,11 @@ RepoGraph reports what static parsing can establish. It does not prove safety.
 - Removed-symbol call findings require direct import binding to a module-level name. A matching
   method spelling and import path can still refer to a different object. Such candidate sites
   appear under `ambiguous-removed-symbol-references` for manual inspection.
+- Removed keyword parameters are a Python `--base` comparison of explicit keywords on surviving
+  definitions. An explicit keyword can disappear while `**kwargs` still accepts it. Changed
+  overload groups with ambiguous definition identity are disclosed. Call findings cover written
+  keywords in direct named-import calls. They do not cover unpacked dictionaries, dynamic
+  dispatch, inherited constructors, re-exports, same-file calls, or external consumers.
 - The MCP server is read-only. It has no auth; HTTP mode is localhost by default and warns on non-loopback binds.
 - Index files are local and gitignored by convention (`.repograph/`).
 

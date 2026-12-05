@@ -243,3 +243,60 @@ def test_review_separates_ambiguous_removed_methods_from_named_imports(tmp_path:
     assert "caller.py:5" in findings
     assert "caller.py:4" not in findings
     assert "caller.py:4" in blind_spots
+
+
+def test_review_reports_removed_python_keywords_and_surviving_named_call(tmp_path: Path):
+    repo = tmp_path
+
+    def git(*args: str) -> None:
+        subprocess.run(
+            ["git", "-c", "user.name=Reviewer", "-c", "user.email=review@example.invalid",
+             *args], cwd=repo, check=True, capture_output=True,
+        )
+
+    git("init", "-q")
+    service = repo / "service.py"
+    service.write_text(
+        "class Parameter:\n"
+        "    def __init__(self, label, *, autocompletion=None, other=None):\n"
+        "        pass\n\n"
+        "def render(pos, /, stale=None, *, kept=None):\n    pass\n\n"
+        "def wrapper(*, legacy=None):\n    pass\n", encoding="utf-8",
+    )
+    (repo / "client.py").write_text(
+        "from service import render as show\n\n"
+        "show(1,\n     stale=True)\n"
+        "def other(*, stale):\n    pass\n"
+        "other(stale=True)\n", encoding="utf-8",
+    )
+    git("add", ".")
+    git("commit", "-qm", "base")
+    service.write_text(
+        "class Parameter:\n"
+        "    def __init__(self, label, *, other=None):\n"
+        "        pass\n\n"
+        "def render(stale, /, *, kept=None):\n    pass\n\n"
+        "def wrapper(**kwargs):\n    pass\n", encoding="utf-8",
+    )
+
+    output = run_cli(repo, "impact", "--base", "HEAD", "--json")
+    assert output.returncode == 0, output.stderr
+    data = json.loads(output.stdout)
+    parameters = data["target"]["removed_keyword_parameters"]
+    assert [(p["qualified_name"], p["parameter"], p["change"]) for p in parameters] == [
+        ("Parameter.__init__", "autocompletion", "removed"),
+        ("render", "stale", "positional-only"),
+        ("wrapper", "legacy", "absorbed-by-kwargs"),
+    ]
+    assert parameters[0]["confidence"] == "confirmed"
+    assert parameters[0]["evidence"]["location"] == "service.py:2"
+    assert parameters[0]["current_evidence"]["location"] == "service.py:2"
+    assert [c["evidence"]["location"] for c in data["removed_keyword_calls"]] == ["client.py:4"]
+    assert data["removed_keyword_calls"][0]["confidence"] == "inferred"
+    assert any(s["kind"] == "removed-keyword-call-coverage" for s in data["blind_spots"])
+
+    markdown = run_cli(repo, "impact", "--base", "HEAD", "--markdown")
+    assert markdown.returncode == 0, markdown.stderr
+    assert "`Parameter.__init__` lost explicit keyword `autocompletion=`" in markdown.stdout
+    assert "`client.py:4`" in markdown.stdout
+    assert "still accepts arbitrary keywords" in markdown.stdout
